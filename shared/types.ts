@@ -26,7 +26,8 @@ export interface Api {
   // JSON text of snapshot() and of its operations, parsed in the page (much cheaper to transfer).
   snapshotText(): Promise<string>;
   operationsText(): Promise<string>;
-  save(draft: ProfileDraft): Promise<Profile>;
+  // With `base`, the draft an edit started from, a profile changed since then is not overwritten.
+  save(draft: ProfileDraft, base?: ProfileDraft): Promise<Profile>;
   remove(id: string): Promise<void>;
   launch(id: string): Promise<void | { error: { code: string; profileId: string; message: string } }>;
   discover(): Promise<Candidate[]>;

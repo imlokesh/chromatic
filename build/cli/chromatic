@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# For Git Bash. Command Prompt and PowerShell use chromatic.cmd.
+root="$(cd "$(dirname "$0")/.." && pwd -W)"
+ELECTRON_RUN_AS_NODE=1 exec "$root/Chromatic.exe" "$root/resources/app.asar/dist-electron/electron/cli.js" "$@"

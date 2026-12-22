@@ -5,12 +5,13 @@ import { randomUUID } from 'node:crypto';
 import { LaunchQueue, spawnBrowser } from './launch';
 import { progressNotifier } from '../shared/performance';
 import { z } from 'zod';
-import { Store, draftSchema, referenceSchema, requireProfile, settingsSchema, visibleProfiles, proxySchema, labelList } from './store';
+import { Store, draftSchema, editableKey, referenceSchema, requireProfile, settingsSchema, visibleProfiles, proxySchema, labelList } from './store';
 import { browserId, canonical, discoverProfiles, exists, installedBrowsers, launchArgs, mergeBrowsers, validateFlags } from './browsers';
 import { Cleaner, browserClosed, closureMonitor, noLinks } from './cleanup';
 import { PinGate } from './security';
 import { dataDirInUse, processes } from './windows';
 import { duplicateProfile, forkProfile, scanProfileStorage } from './profile-data';
+import { createCliRunner, startCliServer } from './cli-api';
 import { createBridge, protectProxy, requireFreshPassword, revealProxy, testProxy } from './proxy';
 import type { Browser, Candidate, Profile, Snapshot, Operation } from '../shared/types';
 
@@ -26,6 +27,7 @@ const operations = new Map<string, { value: Operation; controller: AbortControll
 const launchQueue = new LaunchQueue();
 const launched = new Map<string, { config: string; spawnedAt: number; bridge?: Awaited<ReturnType<typeof createBridge>> }>();
 let browsersReady: Promise<void> = Promise.resolve();
+let cliServer: Awaited<ReturnType<typeof startCliServer>> | undefined;
 function beginOperation(type: Operation['type'], profileIds: string[], work: (o: Operation, signal: AbortSignal) => Promise<void>) {
   for (const [id, op] of operations) if (op.value.status !== 'running' && operations.size >= 30) operations.delete(id);
   const value: Operation = { id: randomUUID(), type, profileIds, status: 'running', done: 0, total: 0, message: 'Preparing…' };
@@ -203,6 +205,40 @@ function snapshot(isLauncher: boolean): Snapshot {
     settings: store.state.settings, unlocked: gate.unlocked, hasPin: Boolean(store.state.pin), hotkeyError,
     pending: isLauncher ? undefined : pending, version: app.getVersion(), operations: visibleOperations(isLauncher) };
 }
+// Shared by the manager and the command line. Callers refresh the windows afterwards.
+// `base` is the profile as the caller first read it, so a change made since is not overwritten.
+async function saveProfile(input: unknown, { base, commandLine = false }: { base?: unknown; commandLine?: boolean } = {}) {
+  const draft = draftSchema.parse(input);
+  if (draft.id && [...operations.values()].some(o => o.value.type === 'fork' && o.value.status === 'running' && o.value.profileIds.includes(draft.id!))) throw new Error('Wait for the fork to finish before editing its source.'); let old = draft.id ? profile(draft.id) : undefined;
+  const before = old && editableKey(publicProfile(old));
+  if (old && base && editableKey(draftSchema.parse(base)) !== before) throw new Error('This profile was changed while you were editing it. Close the editor and open it again to see the latest settings.');
+  if (draft.hidden && (!store.state.pin || !gate.unlocked)) throw new Error('Set and unlock your PIN in Settings before hiding a profile.');
+  const b = store.state.browsers.find(b => b.id === draft.browserId); if (!b) throw new Error('Choose an installed browser.');
+  const id = old?.id || randomUUID();
+  if (old && (draft.dataDir !== old.dataDir || draft.profileDir !== old.profileDir || draft.browserId !== old.browserId || draft.kind !== old.kind)) throw new Error('A saved profile’s browser and data location are fixed. Add a separate profile to use a different location.');
+  const dataDir = draft.dataDir || path.join(root, 'Profiles', id);
+  if (!path.isAbsolute(dataDir)) throw new Error('Choose an absolute profile folder.');
+  if (draft.profileDir && (path.basename(draft.profileDir) !== draft.profileDir || ['.', '..'].includes(draft.profileDir))) throw new Error('Invalid browser profile folder.');
+  if (draft.kind === 'existing' && !await exists(dataDir)) throw new Error('The selected profile folder does not exist.');
+  if (!old && draft.kind === 'managed' && await exists(dataDir) && (await fs.readdir(dataDir)).length) throw new Error('Choose an empty folder for a new isolated profile, or add it as an existing profile.');
+  // Another save, label change or removal may have finished during the folder checks above.
+  if (old) { old = profile(old.id); if (editableKey(publicProfile(old)) !== before) throw new Error('This profile was changed by someone else at the same time. Try again.'); }
+  const p: Profile = { ...draft, id, dataDir, createdAt: old?.createdAt || Date.now(), lastUsed: old?.lastUsed };
+  const taken = store.state.profiles.find(other => other.id !== p.id && sameLocation(other, p));
+  if (taken) throw new Error(commandLine && taken.hidden ? 'Chromatic cannot use this browser data location. Choose another.' : 'This browser data location is already registered.');
+  const protectedProxy = protectProxy(draft.proxy, old ? store.state.proxySecrets[old.id] : undefined, safeStorage, old?.proxy);
+  p.proxy = protectedProxy.proxy;
+  launchArgs(b, { ...p, proxy: { ...p.proxy, mode: p.proxy.mode === 'review' ? 'system' : p.proxy.mode } }, store.state.settings);
+  if (cleaner.busy.has(id)) throw new Error('Wait for slimming to finish before editing this profile.');
+  cleaner.invalidate(id);
+  if (protectedProxy.secret) store.state.proxySecrets[id] = protectedProxy.secret; else delete store.state.proxySecrets[id];
+  store.state.profiles = [...store.state.profiles.filter(p => p.id !== id), p]; await store.persist(); return publicProfile(p);
+}
+async function removeProfile(id: unknown) {
+  const p = profile(id);
+  if (cleaner.busy.has(p.id) || [...operations.values()].some(o => o.value.status === 'running' && o.value.profileIds.includes(p.id))) throw new Error('Wait for the current profile operation to finish.');
+  delete store.state.proxySecrets[p.id]; store.state.profiles = store.state.profiles.filter(x => x.id !== p.id); cleaner.invalidate(p.id); await store.persist();
+}
 async function dispatch(sender: Electron.WebContents, method: string, args: unknown[]) {
   const isLauncher = sender === launcher?.webContents;
   if (method === 'snapshot') return snapshot(isLauncher);
@@ -278,29 +314,8 @@ async function dispatch(sender: Electron.WebContents, method: string, args: unkn
     const p = profile(args[0]); const b = browserFor(p); const result = await dialog.showOpenDialog({ title: `Locate ${b.name}`, properties: ['openFile'], filters: [{ name: 'Browser executable', extensions: ['exe'] }] });
     if (!result.canceled) { profile(p.id); b.executable = result.filePaths[0]; await store.persist(); changed(); } return;
   }
-  if (method === 'save') {
-    const draft = draftSchema.parse(args[0]);
-    if (draft.id && [...operations.values()].some(o => o.value.type === 'fork' && o.value.status === 'running' && o.value.profileIds.includes(draft.id!))) throw new Error('Wait for the fork to finish before editing its source.'); const old = draft.id ? profile(draft.id) : undefined;
-    if (draft.hidden && (!store.state.pin || !gate.unlocked)) throw new Error('Set and unlock your PIN in Settings before hiding a profile.');
-    const b = store.state.browsers.find(b => b.id === draft.browserId); if (!b) throw new Error('Choose an installed browser.');
-    const id = old?.id || randomUUID();
-    if (old && (draft.dataDir !== old.dataDir || draft.profileDir !== old.profileDir || draft.browserId !== old.browserId || draft.kind !== old.kind)) throw new Error('A saved profile’s browser and data location are fixed. Add a separate profile to use a different location.');
-    const dataDir = draft.dataDir || path.join(root, 'Profiles', id);
-    if (!path.isAbsolute(dataDir)) throw new Error('Choose an absolute profile folder.');
-    if (draft.profileDir && (path.basename(draft.profileDir) !== draft.profileDir || ['.', '..'].includes(draft.profileDir))) throw new Error('Invalid browser profile folder.');
-    if (draft.kind === 'existing' && !await exists(dataDir)) throw new Error('The selected profile folder does not exist.');
-    if (!old && draft.kind === 'managed' && await exists(dataDir) && (await fs.readdir(dataDir)).length) throw new Error('Choose an empty folder for a new isolated profile, or add it as an existing profile.');
-    const p: Profile = { ...draft, id, dataDir, createdAt: old?.createdAt || Date.now(), lastUsed: old?.lastUsed };
-    if (store.state.profiles.some(other => other.id !== p.id && sameLocation(other, p))) throw new Error('This browser data location is already registered.');
-    const protectedProxy = protectProxy(draft.proxy, old ? store.state.proxySecrets[old.id] : undefined, safeStorage, old?.proxy);
-    p.proxy = protectedProxy.proxy;
-    launchArgs(b, { ...p, proxy: { ...p.proxy, mode: p.proxy.mode === 'review' ? 'system' : p.proxy.mode } }, store.state.settings);
-    if (cleaner.busy.has(id)) throw new Error('Wait for slimming to finish before editing this profile.');
-    cleaner.invalidate(id);
-    if (protectedProxy.secret) store.state.proxySecrets[id] = protectedProxy.secret; else delete store.state.proxySecrets[id];
-    store.state.profiles = [...store.state.profiles.filter(p => p.id !== id), p]; await store.persist(); pending = undefined; changed(); return publicProfile(p);
-  }
-  if (method === 'remove') { const p = profile(args[0]); if (cleaner.busy.has(p.id) || [...operations.values()].some(o => o.value.status === 'running' && o.value.profileIds.includes(p.id))) throw new Error('Wait for the current profile operation to finish.'); delete store.state.proxySecrets[p.id]; store.state.profiles = store.state.profiles.filter(x => x.id !== p.id); cleaner.invalidate(p.id); await store.persist(); changed(); return; }
+  if (method === 'save') { const saved = await saveProfile(args[0], { base: args[1] }); pending = undefined; changed(); return saved; }
+  if (method === 'remove') { await removeProfile(args[0]); changed(); return; }
   if (method === 'discover') {
     const installed = await installedBrowsers(); store.state.browsers = mergeBrowsers(store.state.browsers, installed); await store.persist();
     discovered = (await discoverProfiles(store.state.browsers)).filter(c => !store.state.profiles.some(p => sameLocation(p, c)));
@@ -358,7 +373,8 @@ async function dispatch(sender: Electron.WebContents, method: string, args: unkn
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', (_event, args) => { void handleFileArgs(args); });
+  // A background start (sign-in or the command line) of a running app has nothing to show.
+  app.on('second-instance', (_event, args) => { if (!args.includes('--background')) void handleFileArgs(args); });
   app.whenReady().then(async () => {
     await store.load();
     nativeTheme.themeSource = store.state.settings.theme; syncLoginItem();
@@ -375,10 +391,15 @@ else {
     tray.on('click', showLauncher); registerHotkey();
     powerMonitor.on('lock-screen', lock); powerMonitor.on('suspend', lock);
     setInterval(() => { if (wasUnlocked && !gate.unlocked) { cancelPrivateOperations(); cleaner.invalidate(); changed(); } wasUnlocked = gate.unlocked; }, 1000).unref();
+    cliServer = await startCliServer(root, createCliRunner({
+      profiles: () => store.state.profiles.map(publicProfile), browsers: () => store.state.browsers, ready: () => browsersReady,
+      save: async draft => { const saved = await saveProfile(draft, { commandLine: true }); changed(); return saved; },
+      remove: async id => { await removeProfile(id); changed(); }, launch: id => launch(id)
+    })).catch(() => undefined); // The app stays usable without its command line.
     if (!process.argv.includes('--background')) await handleFileArgs(process.argv);
     // Leave startup to the manager, then warm the launcher.
     setTimeout(prepareLauncher, 1500).unref();
-  }).catch(error => { dialog.showErrorBox('Chromatic could not start', error.message); app.quit(); });
+  }).catch(error => { dialog.showErrorBox('Chromatic could not start', error.message); app.exit(1); });
 }
 app.on('before-quit', event => {
   if (!quitting && [...operations.values()].some(o => o.value.status === 'running')) { event.preventDefault(); showManager(); dialog.showMessageBoxSync({ type: 'info', message: 'An operation is still running.', detail: 'Wait for it to finish, or cancel it in Chromatic before quitting.' }); return; }
@@ -388,5 +409,5 @@ app.on('before-quit', event => {
   }
   quitting = true; gate.lock(); for (const v of launched.values()) void v.bridge?.close();
 });
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => { globalShortcut.unregisterAll(); cliServer?.close(); });
 app.on('window-all-closed', () => {});

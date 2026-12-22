@@ -1,6 +1,6 @@
 {
   "name": "chromatic-launcher",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "A quiet home for every browser profile",
   "author": "Chromatic",
   "private": true,
@@ -9,10 +9,12 @@
     "dev": "vite --host 127.0.0.1",
     "dev:app": "npm run build && electron .",
     "build": "tsc --noEmit && vite build && tsc -p tsconfig.electron.json",
+    "cli": "node dist-electron/electron/cli.js",
     "test": "vitest run",
     "package": "npm run build && electron-builder --win nsis --x64 --publish never",
     "check": "tsc --noEmit",
     "test:smoke": "npm run build && node scripts/smoke.cjs",
+    "test:cli": "npm run build && node scripts/cli-smoke.cjs",
     "test:performance": "npm run build && node scripts/performance-smoke.cjs"
   },
   "dependencies": {
@@ -45,6 +47,12 @@
       "dist/**/*",
       "dist-electron/**/*",
       "assets/**/*"
+    ],
+    "extraFiles": [
+      {
+        "from": "build/cli",
+        "to": "bin"
+      }
     ],
     "win": {
       "target": "nsis",

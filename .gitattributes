@@ -10,3 +10,5 @@
 *.svg text eol=lf
 *.ico binary
 *.png binary
+build/cli/chromatic text eol=lf
+*.cmd text eol=crlf

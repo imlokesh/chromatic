@@ -17,6 +17,8 @@ export const profileSchema = z.object({
   proxy: proxySchema, noDefaultFlags: z.boolean(), lastUsed: z.number().optional(), createdAt: z.number()
 }).strict();
 export const draftSchema = profileSchema.omit({ id: true, createdAt: true, lastUsed: true }).extend({ id: z.string().uuid().optional() });
+// What a person or script can edit, in a stable form. Launching a profile does not change it.
+export function editableKey(p: Profile | z.input<typeof draftSchema>) { const { createdAt: _, lastUsed: __, ...draft } = p as Profile; return JSON.stringify(draftSchema.parse(draft)); }
 const browserSchema = z.object({ id: z.string(), name: z.string(), executable: z.string(), family: z.literal('chromium'), dataRoot: z.string().optional(), isDefault: z.boolean().optional(), unpackedExtensions: z.boolean() });
 const stateSchema = z.object({ version: z.literal(2), profiles: z.array(profileSchema), browsers: z.array(browserSchema), settings: settingsSchema,
   proxySecrets: z.record(z.string()).default({}), pin: z.string().optional(), attempts: z.number().default(0), blockedUntil: z.number().default(0) });

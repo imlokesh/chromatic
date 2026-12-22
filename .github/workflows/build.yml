@@ -19,6 +19,7 @@ jobs:
       - run: npm run build
       - run: node scripts/smoke.cjs
       - run: node scripts/features-smoke.cjs
+      - run: node scripts/cli-smoke.cjs
       - run: npm run package
       - uses: actions/upload-artifact@v7
         with:

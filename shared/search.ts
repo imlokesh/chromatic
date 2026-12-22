@@ -14,7 +14,7 @@ export function groupProfiles(profiles: Profile[], labels: string[], labelFilter
     .map(label => ({ label, profiles: buckets.get(label.toLocaleLowerCase())! })),
     ...(unlabeled.length ? [{ label: 'Unlabeled', profiles: unlabeled }] : [])];
 }
-export function searchProfiles(profiles: Profile[], query: string, browserNames: Record<string, string> = {}) {
+export function searchProfiles(profiles: Profile[], query: string, browserNames: Record<string, string> = {}, scattered = true) {
   const q = query.trim().toLocaleLowerCase();
   const score = (p: Profile) => {
     const name = p.name.toLocaleLowerCase();
@@ -24,6 +24,8 @@ export function searchProfiles(profiles: Profile[], query: string, browserNames:
     if (name.includes(q)) return 600;
     const text = [name, ...p.labels, browserNames[p.browserId] || ''].join(' ').toLocaleLowerCase();
     if (q.split(/\s+/).every(word => text.includes(word))) return 400;
+    // Letters in order anywhere suit someone typing in the launcher, but not scripts.
+    if (!scattered) return 0;
     let at = 0;
     for (const char of text) if (char === q[at]) at++;
     return at === q.length ? 100 : 0;

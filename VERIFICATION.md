@@ -1,5 +1,14 @@
 # v0.2.0 verification
 
+## 0.3.0 command line — 2026-12-22
+
+- All 106 unit tests and the production build pass. New tests cover command parsing, UTF-8 and UTF-16 input, empty values, hidden profile exclusion, ambiguous names, proxy changes, strict search, and the handshake between the command and the app.
+- The manager, feature, performance and launch-browser suites pass against the development build. The new `scripts/cli-smoke.cjs` passes against the development build and the packaged files. It covers starting the app on demand from several callers at once, output that is not held open by the background app, a start while another copy is exiting, and a fake app claiming the address left by a crash, which receives no request, password or token.
+- The feature suite also checks that the editor does not overwrite a newer change, and that two overlapping saves do not lose one.
+- The packaged command was run from Git Bash, Command Prompt, PowerShell 7 and Windows PowerShell 5.1, and launched a real headless Chrome.
+- The installer's PATH steps were tested on a separate registry key: missing, normal, already present and over-long values, and an uninstall that fails partway.
+- Limits: PowerShell passes `&` to `.cmd` commands unsafely, and Windows PowerShell 5.1 pipes accents as `?` by default. The README explains both. Creating a profile at a hidden profile's location is refused, which can reveal that the location is in use.
+
 ## 0.2.3 sign-in startup and security update — 2026-11-05
 
 - Electron upgraded from 41.10.7 (end of life) to 45.2.3, and non-breaking `npm audit fix` updates applied. `npm audit --omit=dev` still reports zod 3 (memory use while validating oversized collections). Every zod 3 version is affected, and the fix needs the zod 4 API. Zod only validates data from Chromatic's own windows, its settings file and registered profile IDs.

@@ -43,11 +43,27 @@ const crypto = require('node:crypto');
     const config = await fs.readFile(path.join(root, 'settings.json'), 'utf8'); if (config.includes('smoke-secret')) throw new Error('Plaintext proxy credential persisted');
     state = await page.evaluate(() => window.chromatic.snapshot()); if (JSON.stringify(state).includes('smoke-secret')) throw new Error('Secret exposed in snapshot');
     await page.getByRole('button', { name: 'Actions for Personal', exact: true }).click(); await page.getByRole('menuitem', { name: 'Edit profile', exact: true }).click(); await expect(page.locator('input[type=password]')).toHaveValue(''); await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    // A change made elsewhere while the editor is open is kept, not overwritten.
+    const personal = async () => (await page.evaluate(() => window.chromatic.snapshot())).profiles.find(p => p.name === 'Personal');
+    await page.getByRole('button', { name: 'Actions for Personal', exact: true }).click(); await page.getByRole('menuitem', { name: 'Edit profile', exact: true }).click(); await page.getByRole('button', { name: 'Profile color', exact: false }).nth(2).click();
+    await page.evaluate(async p => { const { createdAt, lastUsed, ...draft } = p; await window.chromatic.save({ ...draft, urls: ['https://elsewhere.example'] }); }, await personal());
+    await page.getByRole('button', { name: 'Save changes' }).click(); await expect(page.getByRole('dialog', { name: 'Edit profile' })).toContainText('changed while you were editing'); await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    if ((await personal()).urls[0] !== 'https://elsewhere.example') throw new Error('The editor overwrote a newer change');
+    // The same when the other change lands while a save waits for a slow drive.
+    const slow = path.join(temp, 'slow-drive'); await fs.mkdir(slow);
+    await app.evaluate((_, slow) => { const { promises } = process.mainModule.require('node:fs'); const access = promises.access; promises.access = async (p, ...rest) => { if (p === slow) await new Promise(r => setTimeout(r, 600)); return access(p, ...rest); }; }, slow);
+    const race = await page.evaluate(async ({ base, slow }) => {
+      const { id, createdAt, lastUsed, ...draft } = base; const made = await window.chromatic.save({ ...draft, name: 'Slow', kind: 'existing', dataDir: slow, proxy: { mode: 'system', protocol: 'http', host: '', port: 8080, username: '' } });
+      const { createdAt: _, lastUsed: __, ...edit } = made; const saving = window.chromatic.save({ ...edit, name: 'Slow renamed' }).then(() => 'saved', e => e.message);
+      await new Promise(r => setTimeout(r, 200)); await window.chromatic.labels([made.id], ['kept'], 'add'); const outcome = await saving;
+      const after = (await window.chromatic.snapshot()).profiles.find(p => p.id === made.id); await window.chromatic.remove(made.id); return { outcome, name: after.name, labels: after.labels };
+    }, { base: await personal(), slow });
+    if (!race.outcome.includes('at the same time') || race.name !== 'Slow' || !race.labels.includes('kept')) throw new Error(`Overlapping changes collided: ${JSON.stringify(race)}`);
     await page.locator('.profile-row').filter({ hasText: 'Personal' }).getByRole('button', { name: 'Launch', exact: true }).click(); await expect(page.getByRole('button', { name: 'Locate browser', exact: true })).toBeVisible();
     await page.waitForTimeout(250); await page.screenshot({ path: 'artifacts/v2-diagnostics.png' }); await page.getByRole('button', { name: 'Dismiss error' }).click();
     await page.evaluate(async () => { const s = await window.chromatic.snapshot(); await window.chromatic.settings({ ...s.settings, theme: 'dark' }); }); await page.waitForFunction(() => document.documentElement.style.colorScheme === 'dark'); await page.waitForTimeout(250); await page.screenshot({ path: 'artifacts/v2-dark.png' });
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(900, 660)); await page.waitForTimeout(150); await page.waitForTimeout(250); await page.screenshot({ path: 'artifacts/v2-compact.png' });
     if (errors.length) throw new Error(errors.join('\n'));
-    console.log('PASS: grouping, deduplicated selections, bulk labels, fresh duplicate, persistent-data fork, cache exclusion, storage, proxy test error, protected password, launch recovery, themes and compact UI.');
+    console.log('PASS: grouping, deduplicated selections, bulk labels, fresh duplicate, persistent-data fork, cache exclusion, storage, proxy test error, protected password, launch recovery, edit conflicts, themes and compact UI.');
   } finally { await app.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
